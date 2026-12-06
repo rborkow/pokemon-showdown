@@ -1,8 +1,8 @@
 # Battle simulation performance analysis
 
-**Takeaway:** most of the battle loop's time goes to *finding* event handlers, not running them. On every event the engine asks every status, volatile, ability, item and condition in play whether it has a handler. About 3,000 property lookups happen per turn, and 99.8% of them find nothing. Each of those misses is a megamorphic property access, the slowest kind of lookup in V8. The Node layer around the engine (streams, promises, JSON requests, GC, startup) adds about 15% end to end. That is real but secondary. A behaviour-preserving negative cache on handler lookups makes battles 14–35% faster by itself, and handler discovery still takes about 38% of the remaining time, so more can be gained.
+**Takeaway:** most of the battle loop's time goes to *finding* event handlers, not running them. On every event the engine asks every status, volatile, ability, item and condition in play whether it has a handler. About 3,000 property lookups happen per turn, and 99.8% of them find nothing. Each of those misses is a megamorphic property access, the slowest kind of lookup in V8. The Node layer around the engine (streams, promises, JSON requests, GC, startup) adds about 15% end to end. That is real but secondary. `Battle#getCallback` now negative-caches handler lookups, which makes battles 15–31% faster (1.18–1.45×) and leaves battle logs byte-identical. Handler discovery still takes about 38% of the remaining time, so more can be gained.
 
-All numbers below are from Node 22.23 on a 4-vCPU Linux container, with random-battle formats and the `RandomPlayerAI` used by `tools/simulate`. Timings vary about ±10% from run to run in this environment, so comparisons use medians of several runs taken in the same session. Every engine variant was checked to play byte-identical battles (the same total turn count over the same seeded battles).
+The profiling numbers below were measured before the `getCallback` fix; the section on the fix gives before-and-after figures. All numbers are from Node 22.23 on a 4-vCPU Linux container, with random-battle formats and the `RandomPlayerAI` used by `tools/simulate`. Timings vary about ±10% from run to run in this environment, so comparisons use medians of several runs taken in the same session. Every engine variant was checked to play identical battles: the same total turn count over the same seeded battles, and for the source fix, identical battle logs across all random formats.
 
 ## Reproducing
 
@@ -15,10 +15,11 @@ node tools/perf/harness.js raw    gen9randombattle 300 pregen   # exclude team g
 tools/perf/trials.sh base 3 -- tools/perf/harness.js raw gen9randombattle 150 pregen
 node --cpu-prof --cpu-prof-dir=prof tools/perf/harness.js raw gen9randombattle 300 pregen
 node tools/perf/analyze.js prof/*.cpuprofile
-node -r ./tools/perf/exp-negcache.js tools/perf/harness.js raw gen9randombattle 150 pregen
+PS_DIST=.old-dist node tools/perf/harness.js raw gen9randombattle 150 pregen   # benchmark another build
+node tools/perf/verify-logs.js > after.txt                                      # behaviour check; diff against a base build
 ```
 
-The harness plays the same seeded battles through each mode, deriving seeds exactly as `sim/tools/runner.ts` does, so the modes differ only in transport.
+The harness plays the same seeded battles through each mode, deriving seeds exactly as `sim/tools/runner.ts` does, so the modes differ only in transport. For A/B comparisons, copy a base build's `dist/` to a gitignored directory such as `.old-dist` (it must sit inside the repo to resolve `node_modules`), point `PS_DIST` at it, and alternate runs between builds.
 
 ## A turn costs about 1 ms, and the engine accounts for about 85% of it
 
@@ -63,20 +64,24 @@ Instrumenting one gen9 run (100 battles, 4,483 turns) explains why. Each turn fi
 
 The reason a miss costs so much is a V8 detail. Each Dex effect is a frozen object with its own property set, so each has a distinct hidden class. The property name is built at runtime (`` `on${eventName}` ``), so the lookup site sees hundreds of shapes and dozens of names. It goes megamorphic and overflows V8's lookup caches. A miss is the worst case, because V8 must confirm that the name is absent from the object and from every prototype in its chain (`Ability` → `BasicEffect` → `Object`).
 
-## A negative cache confirms the diagnosis: 14–35% faster with identical battles
+## Negative-caching handler lookups: 15–31% faster with identical battles
 
-`exp-negcache.js` adds about 20 lines: since effects are frozen, it computes each effect's set of `on*` names once and checks that set before reading the property. It is a monkey-patch, not a source change, and it still pays for a `WeakMap` lookup on every call.
+The fix lives in `Battle#getCallback` (`sim/battle.ts`). Dex effects are frozen, so the set of `on*` names each one defines, own or inherited, cannot change. The engine computes that set once per effect, keeps it in a `WeakMap`, and returns `undefined` without touching the effect when the name is absent. Effects that are not frozen skip the cache and are looked up directly as before. `onSwitchIn` lookups on Pokémon always take the full path, because they can fall back to `onStart` or `onAfterEntryHazard`.
 
-| Format | Baseline ms / battle | With negative cache | Change |
-|---|---:|---:|---:|
-| gen9randombattle | 43.5 | 33.4 | −23% |
-| gen9randomdoublesbattle | 60.9 | 42.5 | −30% |
-| gen4randombattle | 40.4 | 26.1 | −35% |
-| gen1randombattle | 16.1 | 13.9 | −14% |
+Benchmarked against the base commit's build, alternating builds, with three runs each (engine only, teams pre-generated, 150 battles):
 
-Turn totals match the baseline exactly in every format.
+| Format | Before (ms / battle) | After | Change | Speedup |
+|---|---:|---:|---:|---:|
+| gen9randombattle | 43.9 | 33.7 | −23% | 1.30× |
+| gen9randomdoublesbattle | 58.4 | 42.0 | −28% | 1.39× |
+| gen4randombattle | 37.8 | 26.0 | −31% | 1.45× |
+| gen1randombattle | 16.3 | 13.8 | −15% | 1.18× |
 
-After this change, handler discovery is still the largest cost: `getCallback`, the patch's own bookkeeping, `findEventHandlers`, `findPokemonEventHandlers` and `getByID` together come to about 38% of the profile. A source-level fix should do better than the patch, for example by computing each effect's handler-name set when the Dex loads, storing the resolved effect on volatile state instead of calling `getByID` on every scan, or indexing handlers per event. Indexing handlers per Pokémon and invalidating the index when its status, volatiles, ability or item change would remove most of the search. I estimate another 1.3–1.5× from that, but I have not measured it.
+Through the full stream stack (`tools/simulate`'s path), gen9 random battles went from 54–58 to 44–46 ms. Gen 1 gains least because it has no abilities or items to scan.
+
+Behaviour is unchanged. `verify-logs.js` plays 10 seeded battles in each of 48 random formats, and its log hashes match the base build for all 46 deterministic formats. The other two, Random Roulette and Super Staff Bros Ultimate, use unseeded randomness and differ between runs even on the same build. All 2,832 simulator and random-battle tests pass.
+
+After this change, handler discovery is still the largest cost: `getCallback`, the cache lookup, `findEventHandlers`, `findPokemonEventHandlers` and `getByID` together come to about 38% of the profile. Three further steps follow. The resolved effect could be stored on volatile state instead of being re-resolved with `getByID` on every scan. The handler-name set could be attached when the Dex freezes an effect, which would save the `WeakMap` lookup. Handlers could be indexed per event, or per Pokémon with the index invalidated when its status, volatiles, ability or item change; that would remove most of the search. I estimate another 1.3–1.5× from these, but I have not measured it.
 
 ## The Node layer is a minor tax; the JS execution model is the main one
 
@@ -115,7 +120,7 @@ Scaling is linear up to 2 processes. At 4, each process slows from about 53 to 7
 
 ## What to do, in order of return on effort
 
-1. **Fix handler lookup in the engine.** The negative cache shows 14–35% with identical behaviour. A source-level version (handler sets computed at Dex load, effects stored on volatile state) should beat it, and per-Pokémon handler indexing is the larger structural prize.
+1. **Keep going on handler lookup.** The negative cache is in (1.18–1.45×). Storing resolved effects on volatile state is the next easy step, and per-Pokémon handler indexing is the larger structural prize.
 2. **For bulk simulation, run one process per physical core.** This is about 2× on this machine and needs no engine changes.
 3. **Drive `Battle` directly for bulk runs** if the protocol is not needed. This saves 10–15%, mostly by skipping request JSON.
 4. **Consider a copy-on-write `ActiveMove`.** It is worth up to about 7%, but it needs a careful design because handlers mutate move data.

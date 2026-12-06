@@ -21,7 +21,8 @@
 'use strict';
 
 const path = require('path');
-const PS = path.resolve(__dirname, '../../dist/sim');
+// Set PS_DIST to benchmark another build, e.g. a copy of dist/ from the base commit.
+const PS = path.resolve(process.env.PS_DIST || path.resolve(__dirname, '../../dist'), 'sim');
 const { Battle } = require(PS + '/battle');
 const { PRNG } = require(PS + '/prng');
 const { Teams } = require(PS + '/teams');

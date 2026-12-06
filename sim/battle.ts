@@ -39,6 +39,34 @@ const splitRegex = /^\|split\|p([1234])\n(.*)\n(.*)|.+/gm;
  */
 const MAX_SWITCH_REQUESTS_PER_TURN = 100;
 
+/**
+ * The `on*` property names each effect defines, own or inherited, so that
+ * Battle#getCallback can skip the property lookup when an effect has no
+ * handler for an event. Event dispatch probes thousands of (effect, handler
+ * name) pairs per turn and almost all of them miss; each miss is a
+ * megamorphic property lookup that walks the effect's prototype chain.
+ *
+ * Only frozen effects (everything the Dex hands out) are cached, since their
+ * properties cannot change. Anything else returns null and is looked up
+ * directly every time.
+ */
+const effectHandlerNames = new WeakMap<object, ReadonlySet<string>>();
+function getEffectHandlerNames(effect: object): ReadonlySet<string> | null {
+	let names = effectHandlerNames.get(effect);
+	if (names === undefined) {
+		if (!Object.isFrozen(effect)) return null;
+		const found = new Set<string>();
+		for (let obj = effect; obj && obj !== Object.prototype; obj = Object.getPrototypeOf(obj)) {
+			for (const key of Object.getOwnPropertyNames(obj)) {
+				if (key.startsWith('on')) found.add(key);
+			}
+		}
+		names = found;
+		effectHandlerNames.set(effect, names);
+	}
+	return names;
+}
+
 export function extractChannelMessages<T extends ChannelID | -1>(message: string, channelIds: T[]): ChannelMessages<T> {
 	const channelIdSet = new Set(channelIds);
 	const channelMessages: ChannelMessages<ChannelID | -1> = {
@@ -1033,11 +1061,19 @@ export class Battle {
 	}
 
 	getCallback(target: Pokemon | Side | Field | Battle, effect: Effect, callbackName: string) {
+		const isPokemonSwitchIn = callbackName === 'onSwitchIn' && target instanceof Pokemon;
+		// Fast path: nearly every lookup misses, and a miss on a megamorphic effect object is expensive.
+		// onSwitchIn can fall back to onStart/onAfterEntryHazard below, so it always takes the full path.
+		if (!isPokemonSwitchIn) {
+			const handlerNames = getEffectHandlerNames(effect);
+			if (handlerNames && !handlerNames.has(callbackName)) return undefined;
+		}
+
 		let callback: Function | undefined = (effect as any)[callbackName];
 
 		// Abilities and items Start at different times during the SwitchIn event, so we run their onStart handlers
 		// during the SwitchIn event instead of running the Start event during switch-ins
-		if (target instanceof Pokemon && callbackName === 'onSwitchIn') {
+		if (isPokemonSwitchIn) {
 			if (callback === undefined && !(effect as any).onAnySwitchIn && (
 				['Ability', 'Item'].includes(effect.effectType) ||
 				(effect.effectType === 'Status' && ['ability', 'item'].includes(effect.id.split(':')[0]))
